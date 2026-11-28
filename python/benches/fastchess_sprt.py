@@ -49,6 +49,8 @@ class TournamentConfig:
     alpha_beta: float
     opening_suite: str
     concurrency: int
+    dev_threads: int
+    main_threads: int
     time_ms: int
     increment_ms: int
     max_depth: int
@@ -64,6 +66,8 @@ def prompt_new_config():
         alpha_beta = click.prompt("False +/- rate (alpha/beta)", type=click.FloatRange(min=0, max=0.5, min_open=True, max_open=True)),
         opening_suite = TEST_SUITES_DIR / questionary.select("Opening suite", choices=OPENING_SUITES).ask(),
         concurrency = click.prompt("Games concurrency", type=int),
+        dev_threads = click.prompt("Threads for dev engine", type=click.IntRange(min=1)),
+        main_threads = click.prompt("Threads for main engine", type=click.IntRange(min=1)),
         time_ms = click.prompt("Base time per engine (ms) (enter 0 for no time control)", type=int),
         increment_ms = click.prompt("Increment time per engine (ms) (enter 0 for no time control)", type=int),
         max_depth = click.prompt("Max depth (enter 0 for no max depth)", type=int),
@@ -99,8 +103,8 @@ def build_fastchess_args(config):
         return [
             "caffeinate", "-s", "-i", "-m",
             "fastchess",
-            "-engine", f"cmd={DEV_ENGINE_BINARY}", "name=dev",
-            "-engine", f"cmd={MAIN_ENGINE_BINARY}", "name=main",
+            "-engine", f"cmd={DEV_ENGINE_BINARY}", "name=dev", f"option.Threads={config.dev_threads}",
+            "-engine", f"cmd={MAIN_ENGINE_BINARY}", "name=main", f"option.Threads={config.main_threads}",
             *each_args,
             "-sprt", f"elo0={config.elo0}", f"elo1={config.elo1}", f"alpha={config.alpha_beta}", f"beta={config.alpha_beta}",
             "-rounds", f"{config.max_rounds if config.max_rounds > 0 else 100000}",

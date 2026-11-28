@@ -4,7 +4,7 @@ use crate::engine::params::sp;
 use oxi_chess_lib::game::ChessGame;
 use oxi_chess_lib::game::GameResult::InProgress;
 use oxi_chess_lib::utils::decode_to_uci;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use std::{
     io::{self, BufRead},
@@ -166,15 +166,14 @@ fn spawn_lazy_smp(
         let mut tt_clone = tt.clone();
         thread::spawn(move || {
             let nodes = AtomicU64::new(0);
-            let depth_reported = AtomicU8::new(0);
             let best = iteratively_deepen(
                 &mut game_clone,
                 max_depth,
                 state,
                 &mut tt_clone,
                 &nodes,
-                &depth_reported,
                 mt_suggested,
+                0,
             );
             if let Some(cancel) = cancel {
                 cancel.store(true, Ordering::Relaxed);
@@ -188,26 +187,31 @@ fn spawn_lazy_smp(
         (0..threads).map(|_| (game.clone(), tt.clone())).collect();
 
     thread::spawn(move || {
-        let mut results: Vec<Option<RootBest>> = (0..threads).map(|_| None).collect();
-        // shared across workers: live node total + first-to-report-depth tracker.
+        // only main's (thread 0) result is played - helpers just populate the shared tt.
+        let mut main_result: Option<RootBest> = None;
+        // shared across workers: live node total.
         let nodes = AtomicU64::new(0);
-        let depth_reported = AtomicU8::new(0);
 
         thread::scope(|s| {
-            for (slot, (mut game_owned, mut tt_owned)) in results.iter_mut().zip(worker_inputs) {
+            // handed to thread 0 only - take() leaves None for every helper.
+            let mut main_slot = Some(&mut main_result);
+            for (thread_id, (mut game_owned, mut tt_owned)) in worker_inputs.into_iter().enumerate() {
+                let slot = main_slot.take();
                 let state_clone = Arc::clone(&state);
                 let nodes_ref = &nodes;
-                let depth_reported_ref = &depth_reported;
                 s.spawn(move || {
-                    *slot = Some(iteratively_deepen(
+                    let best = iteratively_deepen(
                         &mut game_owned,
                         max_depth,
                         state_clone,
                         &mut tt_owned,
                         nodes_ref,
-                        depth_reported_ref,
                         mt_suggested,
-                    ));
+                        thread_id,
+                    );
+                    if let Some(slot) = slot {
+                        *slot = Some(best); // helpers' results are dropped here
+                    }
                 });
             }
         });
@@ -216,7 +220,7 @@ fn spawn_lazy_smp(
             cancel.store(true, Ordering::Relaxed);
         }
 
-        if let Some(best) = results.into_iter().flatten().max_by_key(|b| b.best_depth) {
+        if let Some(best) = main_result {
             print_bestmove(&best, ponder_enabled);
         }
     });

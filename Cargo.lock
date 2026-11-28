@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "arrayvec",
  "oxi_chess_lib",
+ "rand",
  "serde",
  "serde-big-array",
  "toml",

@@ -27,6 +27,9 @@ pub struct SearchParams {
     pub victim_weight: i16, // MVV-LVA victim weight
 
     pub tt_age_factor: i16, // TT replacement: entry age penalty, in depth units per age step
+
+    // lazy smp: helper threads skip a depth with probability base_skip_rate * depths_since_last_skip.
+    pub base_skip_rate: f32,
 }
 
 // pawn is the fixed unit of material - not tunable, so it lives outside piece_values.

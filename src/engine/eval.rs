@@ -5,6 +5,9 @@ use crate::engine::utils::{
     pawn_backward, pawn_isolated, pawn_passed, pawn_shield_score, pv_to_uci,
 };
 use arrayvec::ArrayVec;
+use rand::rngs::SmallRng;
+use rand::RngExt;
+// use rand::SeedableRng; // needed by the seeded rng alternative below
 use oxi_chess_lib::board::ChessBoard;
 use oxi_chess_lib::game::ChessGame;
 use oxi_chess_lib::moves::{
@@ -12,30 +15,51 @@ use oxi_chess_lib::moves::{
 };
 use oxi_chess_lib::utils::{file_value, rank_value};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-// nodes: shared running node total. depth_reported: highest depth reported so far (one thread per depth).
+// nodes: shared running node total. only main (thread 0) prints info lines.
 pub fn iteratively_deepen(
     game: &mut ChessGame,
     max_depth: u8,
     state: Arc<SearchState>,
     tt: &mut TT,
     nodes: &AtomicU64,
-    depth_reported: &AtomicU8,
     mt_suggested: Option<u32>,
+    thread_id: usize,
 ) -> RootBest {
-    println!("info string start eval {}", evaluate(&game.board));
+    if thread_id == 0 {
+        println!("info string start eval {}", evaluate(&game.board));
+    }
     let start_time = Instant::now();
     let age = (game.moves.len() / 2) as u8; // age for transposition table entries
     let mut best = RootBest::new(game.legal_moves[0]); // fallback if stop hits immediately
     let mut killers = search::KillerTable::new(); // accumulates across all depths, not reset per-depth
     let search_time_multiplier: f32 = 1.0; // scales mt_suggested - see TODO below
+    // lazy smp depth skipping - unseeded (os entropy) for now, so testing averages over skip patterns.
+    // seeded alternative: reproducible, but each thread repeats one fixed pattern every search.
+    // let mut rng = SmallRng::seed_from_u64(thread_id as u64);
+    let mut rng: SmallRng = rand::make_rng();
+    let mut depths_since_last_skip: u32 = 0;
 
     for d in 1..=max_depth {
         if state.stop.load(Ordering::Relaxed) {
             return best;
         } else {
+            // helper threads (not thread 0) skip depths at a rising "hazard rate":
+            // the longer since the last skip, the likelier the next one.
+            let is_helper_thread = thread_id != 0;
+            if is_helper_thread {
+                depths_since_last_skip += 1;
+                let skip_probability = sp().base_skip_rate * depths_since_last_skip as f32;
+                let roll: f32 = rng.random(); // uniform in [0, 1)
+
+                if roll < skip_probability {
+                    depths_since_last_skip = 0;
+                    continue; // skip this depth entirely
+                }
+            }
+
             let legal_moves = game.legal_moves.clone();
             let mut pv: ArrayVec<u16, MAX_PV_LEN> = ArrayVec::new();
             let (_, _, dnodes, _) = negamax(
@@ -57,24 +81,7 @@ pub fn iteratively_deepen(
             );
             nodes.fetch_add(dnodes, Ordering::Relaxed);
             // best is authoritative regardless of interruption - negamax publishes it incrementally.
-            // CAS-claim: only the first thread to finish depth d reports it.
-            let mut last_reported = depth_reported.load(Ordering::Relaxed);
-            let won_report = !state.stop.load(Ordering::Relaxed)
-                && loop {
-                    if d <= last_reported {
-                        break false;
-                    }
-                    match depth_reported.compare_exchange_weak(
-                        last_reported,
-                        d,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    ) {
-                        Ok(_) => break true,
-                        Err(actual) => last_reported = actual,
-                    }
-                };
-            if won_report {
+            if thread_id == 0 && !state.stop.load(Ordering::Relaxed) {
                 let elapsed = start_time.elapsed().as_millis().max(1);
                 let total_nodes = nodes.load(Ordering::Relaxed);
                 let nps = ((total_nodes * 1000) as u128) / elapsed;
@@ -86,18 +93,28 @@ pub fn iteratively_deepen(
             }
             // a mate proven within the fully-searched depth (not check-extension/quiescence) is
             // trustworthy - every root move was compared at this depth, nothing deeper can improve it.
-            if best.best_score.abs() > MATE_THRESHOLD && 10000 - best.best_score.abs() <= d as i16 {
-                state.stop.store(true, Ordering::Relaxed);
-            } else if let Some(budget) = mt_suggested {
-                // TODO: adjust search_time_multiplier here based on accuracy-pressure
-                // heuristics (tactical density, positional tension, eval variance).
-                if start_time.elapsed().as_millis() as f32 >= budget as f32 * search_time_multiplier
+            // only main (thread 0) decides when the search ends - helpers never set stop.
+            if thread_id == 0 {
+                if best.best_score.abs() > MATE_THRESHOLD
+                    && 10000 - best.best_score.abs() <= d as i16
                 {
                     state.stop.store(true, Ordering::Relaxed);
+                } else if let Some(budget) = mt_suggested {
+                    // TODO: adjust search_time_multiplier here based on accuracy-pressure
+                    // heuristics (tactical density, positional tension, eval variance).
+                    if start_time.elapsed().as_millis() as f32
+                        >= budget as f32 * search_time_multiplier
+                    {
+                        state.stop.store(true, Ordering::Relaxed);
+                    }
                 }
             }
             game.legal_moves = legal_moves; // restore legal_moves
         }
+    }
+    // main reached max_depth - stop helpers so bestmove isn't held up waiting on them.
+    if thread_id == 0 {
+        state.stop.store(true, Ordering::Relaxed);
     }
     best
 }
