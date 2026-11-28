@@ -2,7 +2,7 @@
 
 A UCI-compatible chess engine written in Rust, named after the prophetic wargs of *A Song of Ice and Fire* — seers who look forward and backward through time, much like a search tree.
 
-Built on top of [oxi_chess_lib](https://github.com/jnbradley828/oxi_chess_lib), which handles game state, move generation, move making/unmaking, and game result detection.
+Includes its own chess rules module (`src/chess/`, originally the separate oxi_chess_lib): bitboard board representation, magic-bitboard move generation, make/unmake with incremental Zobrist hashing, and game result detection.
 
 ---
 
@@ -73,6 +73,9 @@ The first move at each node is searched with the full window. Every later move g
 - **Reverse futility pruning (RFP)** — at shallow depths, cut the node if the static eval already beats beta by a margin.
 - **Null move pruning (NMP)** — if passing the turn still fails high in a reduced-depth search, cut the node. Disabled in check and in pawn-only positions, where zugzwang makes it unsafe.
 
+### Lazy SMP
+With `Threads` > 1, several threads search the same position at once, sharing one lockless transposition table. Only the main thread's result is played; helper threads exist to fill the table with entries the main thread can reuse. Helpers randomly skip iterations (with a probability that rises the longer they go without skipping), so they drift ahead of the main thread instead of duplicating its work.
+
 ### Quiescence Search
 At the depth limit, the search keeps resolving non-losing captures until the position is quiet, so it never evaluates mid-exchange. The static eval serves as a "stand pat" floor, since the side to move can decline to capture. If the side to move is in check, the search extends one ply instead.
 
@@ -80,7 +83,7 @@ At the depth limit, the search keeps resolving non-losing captures until the pos
 A **Zobrist-hashed** table caches each searched position's score, depth, bound type, and best move, so positions reached by different move orders aren't searched twice. Full keys are stored to avoid false matches, and entries are **aged** so results from earlier in the game get replaced first.
 
 ### Evaluation
-Material plus **piece-square tables**, with separate middlegame and endgame weights blended by game phase. Additional terms:
+Material plus **piece-square tables** (written from white's side; black reads them rank-flipped), with separate middlegame and endgame weights blended by game phase. Additional terms:
 - **King safety** — pressure on the king zone, pawn shield, open files near the king
 - **Pawn structure** — passed, isolated, backward, and doubled pawns
 - **Mobility** — squares attacked per piece

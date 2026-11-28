@@ -5,8 +5,8 @@ edition = "2024"
 
 [dependencies]
 arrayvec = "0.7.8"
-oxi_chess_lib = { git = "https://github.com/jnbradley828/oxi_chess_lib" }
 rand = { version = "=0.10.2", default-features = false, features = ["sys_rng"] }
+rustc-hash = "2.1.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde-big-array = "0.5.1"
 toml = "1.1.6"
@@ -21,3 +21,9 @@ tuning = []
 name = "texel"
 path = "src/bin/texel.rs"
 required-features = ["tuning"]
+
+# whole-program optimization for the shipped binary - same search, faster code. slower builds.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"

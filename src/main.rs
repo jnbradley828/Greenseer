@@ -1,9 +1,6 @@
-mod engine;
-mod uci;
-
-use crate::engine::params::initialize_params;
+use Greenseer::engine::params::initialize_params;
 
 fn main() {
     initialize_params();
-    uci::run();
+    Greenseer::uci::run();
 }

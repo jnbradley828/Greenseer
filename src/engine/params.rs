@@ -1,3 +1,4 @@
+use crate::chess::{KING, KNIGHT, PAWN};
 use serde::Deserialize;
 use serde_big_array::BigArray;
 
@@ -8,7 +9,7 @@ pub struct SearchParams {
 
     pub move_overhead: u32, // ms reserved off the clock before time-management math
 
-    // time management (handle_go's time-control branch)
+    // time management (driver::allocate_time)
     pub panic_threshold_ms: u32, // below this, skip budgeting and move instantly
     pub single_legal_move_time_ms: u32, // forced move - no thinking needed
     pub time_divisor: u32,       // base move time = time_remaining / time_divisor
@@ -24,8 +25,6 @@ pub struct SearchParams {
     pub nmp_min_depth: u8, // null move pruning: skipping your move still scores >= beta
     pub nmp_reduction: u8,
 
-    pub victim_weight: i16, // MVV-LVA victim weight
-
     pub tt_age_factor: i16, // TT replacement: entry age penalty, in depth units per age step
 
     // lazy smp: helper threads skip a depth with probability base_skip_rate * depths_since_last_skip.
@@ -34,6 +33,16 @@ pub struct SearchParams {
 
 // pawn is the fixed unit of material - not tunable, so it lives outside piece_values.
 pub const PAWN_VALUE: i16 = 100;
+
+// piece_type 0-5 = pawn, knight, bishop, rook, queen, king. the king is worth 0 - it's never
+// actually captured, so it never counts as material.
+pub fn piece_value(ep: &EvalParams, piece_type: u8) -> i16 {
+    match piece_type {
+        PAWN => PAWN_VALUE,
+        KING => 0,
+        _ => ep.piece_values[(piece_type - KNIGHT) as usize],
+    }
+}
 
 // tunable evaluation weights.
 #[derive(Deserialize, Debug)]
@@ -94,7 +103,9 @@ pub struct EvalParams {
     pub eg_king_mod: [i16; 64],
 }
 
+// texel.py writes floats at full f64 precision - harmless when baked into f32 consts.
 #[cfg(not(feature = "tuning"))]
+#[allow(clippy::excessive_precision)]
 mod baked_params {
     use super::*;
     include!(concat!(env!("OUT_DIR"), "/params_const.rs"));
@@ -111,128 +122,65 @@ mod baked_params {
 #[cfg(not(feature = "tuning"))]
 pub use baked_params::*;
 
-// TUNING ONLY BUILD: BUILD PARAMS AT STARTUP AND INCUR A ROUGHLY 5% SLOWDOWN COST
-// DUE TO PARAMETER LOOKUPS INSTEAD OF BEING FOLDED INTO THE BINARY
-
+// tuning-only build: params are parsed from the tomls at startup instead of baked in as consts.
+// the runtime lookups cost roughly 5% nps, so never ship or benchmark this build.
 #[cfg(feature = "tuning")]
 mod tuning {
     use super::*;
+    use serde::de::DeserializeOwned;
     use std::sync::OnceLock;
 
-    pub static SEARCH_PARAMS: OnceLock<SearchParams> = OnceLock::new();
-    pub static EVAL_PARAMS: OnceLock<EvalParams> = OnceLock::new();
+    static SEARCH_PARAMS: OnceLock<SearchParams> = OnceLock::new();
+    static EVAL_PARAMS: OnceLock<EvalParams> = OnceLock::new();
 
-    // fills both boxes from the toml files. called once by main; getters also call it if the boxes
-    // are still empty (e.g. under cargo test, where main never runs).
+    const DEFAULT_PARAMS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/engine");
+
+    // fills both params from the tomls. called once by main; the getters also call it if still
+    // empty (e.g. under cargo test, where main never runs). `--params_path <absolute dir>` reads
+    // both tomls from that folder instead of src/engine/.
     pub fn initialize_params() {
         let args: Vec<String> = std::env::args().collect();
-
-        // returns None if no flag, else returns path to folder containing params.
-        let params_path = args.iter().position(|a| a == "--params_path").map(|i| {
-            args.get(i + 1)
-                .expect("--params_path needs a path to a folder after it")
-                .as_str()
-        });
-        if let Some(p) = params_path {
-            if std::path::Path::new(&p).is_relative() {
-                panic!("--params_path must be absolute.");
+        let params_dir = match args.iter().position(|a| a == "--params_path") {
+            Some(i) => {
+                let dir = args
+                    .get(i + 1)
+                    .expect("--params_path needs a path to a folder after it");
+                if std::path::Path::new(dir).is_relative() {
+                    panic!("--params_path must be absolute.");
+                }
+                dir.as_str()
             }
-        }
-
-        let eval_path: Option<&str>;
-        let search_path: Option<&str>;
-        let eps: String;
-        let sps: String;
-        if params_path.is_some() {
-            eps = [params_path.unwrap(), "/eval_heuristics.toml"].concat();
-            eval_path = Some(&eps);
-            sps = [params_path.unwrap(), "/search_heuristics.toml"].concat();
-            search_path = Some(&sps);
-        } else {
-            eval_path = None;
-            search_path = None;
-        }
-
-        let eval_config = parse_param_toml(ParameterType::Evaluation, eval_path);
-        let search_config = parse_param_toml(ParameterType::Search, search_path);
+            None => DEFAULT_PARAMS_DIR,
+        };
 
         // set() fails if already filled - fine to ignore, since parallel test threads can race here.
-        if let ParamConfig::Eval(params) = eval_config {
-            let _ = EVAL_PARAMS.set(params);
-        }
-        if let ParamConfig::Search(params) = search_config {
-            let _ = SEARCH_PARAMS.set(params);
-        }
+        let _ = EVAL_PARAMS.set(load_params(&format!("{params_dir}/eval_heuristics.toml")));
+        let _ = SEARCH_PARAMS.set(load_params(&format!("{params_dir}/search_heuristics.toml")));
     }
 
     pub fn sp() -> &'static SearchParams {
-        match SEARCH_PARAMS.get() {
-            Some(params) => params,
-            None => {
-                initialize_params();
-                SEARCH_PARAMS.get().unwrap()
-            }
-        }
+        SEARCH_PARAMS.get().unwrap_or_else(|| {
+            initialize_params();
+            SEARCH_PARAMS.get().unwrap()
+        })
     }
 
     pub fn ep() -> &'static EvalParams {
-        match EVAL_PARAMS.get() {
-            Some(params) => params,
-            None => {
-                initialize_params();
-                EVAL_PARAMS.get().unwrap()
-            }
-        }
+        EVAL_PARAMS.get().unwrap_or_else(|| {
+            initialize_params();
+            EVAL_PARAMS.get().unwrap()
+        })
     }
 
-    enum ParameterType {
-        Evaluation,
-        Search,
-    }
-
-    enum ParamConfig {
-        Eval(EvalParams),
-        Search(SearchParams),
-    }
-
-    fn parse_param_toml(param_type: ParameterType, path: Option<&str>) -> ParamConfig {
-        let params_path: &str;
-        if path.is_none() {
-            match param_type {
-                ParameterType::Evaluation => {
-                    params_path = concat!(
-                        env!("CARGO_MANIFEST_DIR"),
-                        "/src/engine/eval_heuristics.toml"
-                    )
-                }
-                ParameterType::Search => {
-                    params_path = concat!(
-                        env!("CARGO_MANIFEST_DIR"),
-                        "/src/engine/search_heuristics.toml"
-                    )
-                }
-            }
-        } else {
-            params_path = path.unwrap();
-        }
-
-        let params_str = std::fs::read_to_string(params_path).unwrap();
-        let params_table: toml::Table = toml::from_str(&params_str).unwrap();
-        let params_vals: toml::Table = params_table
+    // each toml key is a [name] block with value/step/min/max - only `value` is a param.
+    fn load_params<T: DeserializeOwned>(path: &str) -> T {
+        let toml_text = std::fs::read_to_string(path).unwrap();
+        let table: toml::Table = toml::from_str(&toml_text).unwrap();
+        let values: toml::Table = table
             .into_iter()
             .map(|(name, entry)| (name, entry["value"].clone()))
             .collect();
-
-        match param_type {
-            ParameterType::Evaluation => {
-                let params: EvalParams = params_vals.try_into().unwrap();
-                ParamConfig::Eval(params)
-            }
-            ParameterType::Search => {
-                let params: SearchParams = params_vals.try_into().unwrap();
-                ParamConfig::Search(params)
-            }
-        }
+        values.try_into().unwrap()
     }
 }
 
